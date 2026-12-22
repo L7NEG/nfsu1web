@@ -33,7 +33,19 @@
    for (const f of ['texture-component-swizzle', 'texture-compression-unaligned', 'timestamp-query'])
      if (adapter.features.has(f as GPUFeatureName)) want.push(f as GPUFeatureName);
    const device = await adapter.requestDevice({ requiredFeatures: want, requiredLimits: {
-@@ -163,10 +170,13 @@
+@@ -154,7 +161,10 @@
+       giveUp(new Error(`this game process ${was === P.DETACHED ? 'takes no renderer any more (one detached, or the game stopped waiting for one)' : 'already has a renderer'}: start a new game to show it again`));
+   }
+   let enc: Encoder;
+-  try { enc = new Encoder(device, mem, reg.ptr, log); } catch (e) { giveUp(e); }
++  // WebKit on an Intel Mac, whatever its GPU: of WebKit's devices only those have no ASTC (Encoder's splitPool)
++  const splitPool = navigator.vendor.startsWith('Apple') && !adapter.features.has('texture-compression-astc');
++  if (splitPool) log('[gpu] Safari on an Intel Mac: index data in a buffer of its own');
++  try { enc = new Encoder(device, mem, reg.ptr, log, splitPool); } catch (e) { giveUp(e); }
+   enc.logShaders = !!opts.logShaders;
+   for (const id of opts.watchTex ?? []) enc.watchTex.add(id);
+   if (opts.trace === 'dumps') enc.traceDumps = true; else for (const f of opts.trace ?? []) enc.traceSeq.add(f);
+@@ -163,10 +173,13 @@
    try { const j = localStorage.getItem(WARM_KEY); if (j) enc.loadWarm(JSON.parse(j)); } catch { /* storage off: no warm-up */ }
    const vw = vreg.ptr >> 2, vf = vreg.ptr >> 3;
  
@@ -49,7 +61,7 @@
      u[cw + C.dpr1000] = Math.round(devicePixelRatio * 1000);
      u[cw + C.features] = P.FEAT_BC | (device.features.has('texture-component-swizzle') ? P.FEAT_SWIZZLE : 0);
    };
-@@ -226,11 +236,31 @@
+@@ -226,11 +239,31 @@
    let tsTarget: GPUTextureView | null = null;
    const tsView = () => tsTarget ??= device.createTexture({ size: [1, 1], format: 'bgra8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT }).createView();
  
@@ -81,7 +93,7 @@
      const cur = ctx.getCurrentTexture();
      const st = enc.encodeFrame(b, ce, direct ? cur : undefined);
      const scr = enc.screen!;   // the canvas texture itself, or the back buffer
-@@ -359,7 +389,14 @@
+@@ -359,7 +392,14 @@
      }
      lastT = t;
      if (iv.length >= 30) {
@@ -97,7 +109,7 @@
        rafHz = 1000 / med;
        const h = snap(rafHz);
        if (h !== cand) { cand = h; candSince = t; }
-@@ -394,14 +431,16 @@
+@@ -394,14 +434,16 @@
      }
    })();
  
@@ -118,7 +130,7 @@
      }
      publishView();
    });
-@@ -413,7 +452,8 @@
+@@ -413,7 +455,8 @@
        pipelineMs: enc.pipeMs, pipelineMsMax: enc.pipeMsMax, gpuMsAvg: gpuMsN ? gpuMsTotal / gpuMsN : 0, gpuMsMax,
        encodeMsAvg: frames ? encMsTotal / frames : 0, encodeMsLast: encMsLast, drawsLast, passesLast, rafHz, inFlight,
        dumps: u32()[cw + C.dumpsDone], missingTarget: enc.missingTarget, conflicts: enc.conflicts, zMismatch: enc.zMismatch, noVs: enc.noVs,

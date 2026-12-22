@@ -28,7 +28,17 @@
  
    // resources
    private tex: (Tex | undefined)[] = [];
-@@ -113,6 +118,11 @@
+@@ -73,6 +78,9 @@
+   private zpend = new Uint8Array(64); private zpendV = new Float32Array(64);
+   private scratchZ = new Map<string, GPUTextureView>();
+   private pool: GPUBuffer | null = null;
++  /** splitPool: the pool's bytes again, for index fetches alone; written only by GPU copies from the pool */
++  private poolIx: GPUBuffer | null = null;
++  private poolDirty: { offset: number; size: number }[] = [];   // pool ranges not in poolIx yet
+   private vsMods = new Map<number, GPUShaderModule>();
+   private psMods = new Map<number, GPUShaderModule>();
+   private samplers = new Map<number, GPUSampler>();
+@@ -113,14 +121,22 @@
  
    // stats
    totalDraws = 0; totalPasses = 0; pipelinesMade = 0; missingTarget = 0; noVs = 0; zMismatch = 0; conflicts = 0;
@@ -40,8 +50,12 @@
    /** WebGPU calls made by encodeFrame, by kind (totals; what the GPU process decodes and records) */
    calls = { pipe: 0, bg0: 0, bg1: 0, bg1New: 0, blend: 0, ix: 0, draw: 0, pass: 0, copy: 0 };
    private seenFmt = new Set<string>();
-@@ -120,7 +130,7 @@
-   constructor(device: GPUDevice, memory: WebAssembly.Memory, ctlPtr: number, log: (s: string) => void) {
+ 
+-  constructor(device: GPUDevice, memory: WebAssembly.Memory, ctlPtr: number, log: (s: string) => void) {
++  /** splitPool: keep INDEX usage off the mirror pool.  WebKit on Intel Macs gives an INDEX buffer managed storage (a CPU
++   *  and a GPU copy) and writeBuffer writes one or the other, by whether the queue is idle: streamed track geometry came
++   *  out as stretched triangles there.  Without INDEX the pool has a GPU copy only. */
++  constructor(device: GPUDevice, memory: WebAssembly.Memory, ctlPtr: number, log: (s: string) => void, private readonly splitPool = false) {
      this.device = device; this.queue = device.queue; this.memory = memory; this.ctlW = ctlPtr >> 2; this.log = log;
      const f = device.features;
 -    this.feat = { bc: f.has('texture-compression-bc'), swizzle: f.has('texture-component-swizzle'), unaligned: f.has('texture-compression-unaligned' as GPUFeatureName) };
@@ -49,7 +63,16 @@
      this.views();
      const d = device;
      // the shader ABI's explicit layouts (docs/web/gpu-abi.md section 2), shared with the shader check
-@@ -164,8 +174,8 @@
+@@ -141,7 +157,7 @@
+     this.rawBuf = buf('raw', 1 << 20, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+     this.kBuf = buf('vsconst', 1 << 20, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+     this.pBuf = buf('pspar', 1 << 20, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+-    this.pool = buf('pool', 1 << 16, GPUBufferUsage.STORAGE | GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
++    this.poolGrow(1 << 16);
+     this.white = this.makeWhite(false); this.whiteCube = this.makeWhite(true);
+   }
+ 
+@@ -164,8 +180,8 @@
        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
      const px = new Uint8Array(24).fill(255);
      this.queue.writeTexture({ texture: t }, px, { bytesPerRow: 4, rowsPerImage: 1 }, [1, 1, cube ? 6 : 1]);
@@ -60,7 +83,26 @@
    }
  
    // ------------------------------------------------------------ resource queue
-@@ -213,23 +223,27 @@
+@@ -192,7 +208,12 @@
+           } break;
+         case Op.TexFree: if (this.watchTex.has(a0)) this.log(`[watch] tex ${a0} free`); this.texFree(a0); break;
+         case Op.PoolGrow: this.poolGrow(a0); break;
+-        case Op.PoolWrite: if (this.pool && a0 + a1 <= this.pool.size) this.queue.writeBuffer(this.pool, a0, this.u8, data, a1); break;
++        case Op.PoolWrite:
++          if (this.pool && a0 + a1 <= this.pool.size) {
++            this.queue.writeBuffer(this.pool, a0, this.u8, data, a1);
++            if (this.splitPool) this.poolDirty.push({ offset: a0, size: a1 });
++          }
++          break;
+         case Op.ShaderVs: case Op.ShaderPs: {
+           const text = new TextDecoder().decode(this.u8.slice(data, data + Math.max(0, a1 - 1)));
+           const mod = this.module(`${op === Op.ShaderVs ? 'vs' : 'ps'}_${a0}`, text);
+@@ -209,27 +230,32 @@
+       tail = (tail + len) >>> 0;
+       if (++n % 64 === 0) { Atomics.store(this.i32, c + P.C.rqTail, tail | 0); Atomics.notify(this.i32, c + P.C.rqTail); }
+     }
++    this.poolIxSync();
+     Atomics.store(this.i32, c + P.C.rqTail, tail | 0); Atomics.notify(this.i32, c + P.C.rqTail);
      return tail;
    }
  
@@ -92,7 +134,7 @@
      if (gf.bc && ((w & 3) || (h & 3)) && !this.feat.unaligned) {
        const k = `bc-unaligned ${w}x${h}`;
        if (!this.seenFmt.has(k)) { this.seenFmt.add(k); this.log(`[gpu] texture ${id}: ${k} without texture-compression-unaligned (drawn white)`); }
-@@ -247,23 +261,55 @@
+@@ -247,23 +273,55 @@
        if (cube) for (let f = 0; f < 6; f++) rtViews.push(tex.createView({ dimension: '2d', baseArrayLayer: f, arrayLayerCount: 1, baseMipLevel: 0, mipLevelCount: 1 }));
        else rtViews.push(tex.createView({ dimension: '2d', baseMipLevel: 0, mipLevelCount: 1 }));
      }
@@ -150,7 +192,38 @@
      let w = lw, h = lh;
      if (t.bc) { w = (lw + 3) & ~3; h = (lh + 3) & ~3; }
      const dst: GPUTexelCopyTextureInfo = { texture: t.tex, mipLevel: level, origin: { x: 0, y: 0, z: t.cube ? Math.min(face, 5) : 0 } };
-@@ -368,7 +414,7 @@
+@@ -282,7 +340,13 @@
+ 
+   private poolGrow(size: number): void {
+     size = (size + 3) & ~3;
+-    const nb = this.device.createBuffer({ label: 'pool', size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
++    const nb = this.device.createBuffer({ label: 'pool', size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
++      | (this.splitPool ? 0 : GPUBufferUsage.INDEX) });
++    if (this.splitPool) {
++      this.poolIx?.destroy();
++      this.poolIx = this.device.createBuffer({ label: 'pool-ix', size, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
++      this.poolDirty = this.pool ? [{ offset: 0, size: Math.min(this.pool.size, size) }] : [];
++    }
+     if (this.pool) {
+       const e = this.device.createCommandEncoder();
+       e.copyBufferToBuffer(this.pool, 0, nb, 0, Math.min(this.pool.size, size));
+@@ -292,6 +356,15 @@
+     this.pool = nb; this.bufGen++;
+   }
+ 
++  /** splitPool: bring poolIx up to date.  The copies run after every writeBuffer above them in the queue. */
++  private poolIxSync(): void {
++    if (!this.poolDirty.length || !this.pool || !this.poolIx) return;
++    const e = this.device.createCommandEncoder();
++    for (const { offset, size } of this.poolDirty) e.copyBufferToBuffer(this.pool, offset, this.poolIx, offset, size);
++    this.queue.submit([e.finish()]);
++    this.poolDirty = [];
++  }
++
+   // ------------------------------------------------------------------ helpers
+   private grow(b: GPUBuffer, need: number, label: string, usage: number): GPUBuffer {
+     if (b.size >= need) return b;
+@@ -368,7 +441,7 @@
        fragment: { module: fmod, entryPoint: pq ? undefined : 'fs_ff', targets: [{ format: 'bgra8unorm', blend: bs, writeMask: mask }],
          constants: { ALPHA_FUNC: alphaFunc(nd ? 0 : 1) } },
        primitive: { topology: 'triangle-list', frontFace: 'cw', cullMode: cull === 1 ? 'none' : cull === 2 ? 'front' : 'back' },
@@ -159,7 +232,7 @@
      };
    }
  
-@@ -527,7 +573,8 @@
+@@ -527,7 +600,8 @@
      const lastPF = new Float32Array(8);
  
      let pass: GPURenderPassEncoder | null = null;
@@ -169,7 +242,7 @@
      let screenTouched = false;
      const touched = new Set<number>();
      let clearArgb = u32[fw + F.clearArgb];
-@@ -539,7 +586,8 @@
+@@ -539,7 +613,8 @@
      let draws = 0, passes = 0, skipped = 0;
      const endPass = () => { if (pass) { pass.end(); pass = null; } };
  
@@ -179,7 +252,7 @@
        let view: GPUTextureView, w: number, h: number, key: number;
        if (!target) { view = this.screenView!; w = bbW; h = bbH; key = -1; passCube = -1; }
        else {
-@@ -549,16 +597,21 @@
+@@ -549,16 +624,21 @@
          w = t.w; h = t.h; key = (target & 0xFFFF) * 8 + face; passCube = target & 0xFFFF;
        }
        passKey = target ? (target & 0xFFFF) : -1;
@@ -203,7 +276,7 @@
          }
          if (z) { zv = this.zView[zid]; if (this.zpend[zid]) { zclear = true; zval = this.zpendV[zid]; this.zpend[zid] = 0; } }
        }
-@@ -612,14 +665,31 @@
+@@ -612,14 +692,31 @@
            if (pass && curZ === zid) { endPass(); curT = -1; }
          }
        }
@@ -238,3 +311,12 @@
        if (!pass || !count) { if (tr) tr.push(`  #${i} draw skipped: ${pass ? 'no vertices' : 'no pass (target missing)'}`); skipped++; continue; }
        const p: GPURenderPassEncoder = pass;
  
+@@ -694,7 +791,7 @@
+ 
+       if (isz) {
+         const fmt: GPUIndexFormat = isz === 4 ? 'uint32' : 'uint16';
+-        if (fmt !== cIx) { p.setIndexBuffer(this.pool!, fmt); cIx = fmt; this.calls.ix++; }
++        if (fmt !== cIx) { p.setIndexBuffer(this.poolIx ?? this.pool!, fmt); cIx = fmt; this.calls.ix++; }
+         p.drawIndexed(count, 1, u32[w + D.ixIb] / isz, i32[w + D.ixBase], kb);
+       } else if (vsid > 0) p.draw(count, 1, 0, kb);
+       else p.draw(count, 1, u32[w + D.first], 0);
